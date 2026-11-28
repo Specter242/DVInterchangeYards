@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.11 (2026-11-27)
+
+- Fixed: the Northeast Interchange page in the station booklet was drawn upside down, with yard tracks 1-4 on the main line's side.
+
 ## 0.1.10 (2026-11-21)
 
 - Performance improvements and bug fixes.
