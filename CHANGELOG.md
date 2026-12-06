@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.12 (2026-12-06)
+
+- Fixed: on the route map (dispatcher map), the West Interchange switch now sits north of Machine Factory's bypass junction and branches left (west) to the WI badge west of MF, matching the track in the world.
+
 ## 0.1.11 (2026-11-27)
 
 - Fixed: the Northeast Interchange page in the station booklet was drawn upside down, with yard tracks 1-4 on the main line's side.

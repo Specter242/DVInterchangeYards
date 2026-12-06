@@ -22530,33 +22530,32 @@
   "clear": [
    [
     2,
-    18
+    21
    ]
   ],
   "tiles": [
    {
-    "sprite": "SM-TracksSwitchDivergingR",
+    "sprite": "SM-TracksSwitchDivergingL",
     "x": -675,
-    "y": 125,
+    "y": 275,
     "rot": 0
    },
    {
     "sprite": "SM-Switch",
     "x": -675,
-    "y": 125,
+    "y": 275,
     "rot": 0
    },
    {
     "sprite": "SM-TracksDiagonal",
-    "x": -625,
-    "y": 125,
-    "rot": 0,
-    "sx": -1
+    "x": -725,
+    "y": 275,
+    "rot": 0
    },
    {
     "sprite": "SM-ID",
-    "x": -625,
-    "y": 75,
+    "x": -725,
+    "y": 225,
     "rot": 0,
     "text": "WI"
    }
@@ -22564,7 +22563,7 @@
   "cells": {
    "MFW-R10": [
     2,
-    18
+    21
    ]
   }
  }
