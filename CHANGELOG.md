@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.1.13 (2026-12-16)
+
+- The shunting tracks past the far end of both interchange yards are now 80 m long, so a double-headed pair of engines fits clear of the switches.
+- Each interchange office now has a lost and found shed, where lost items and job booklets can be summoned and picked up.
+
 ## 0.1.12 (2026-12-06)
 
 - Fixed: on the route map (dispatcher map), the West Interchange switch now sits north of Machine Factory's bypass junction and branches left (west) to the WI badge west of MF, matching the track in the world.

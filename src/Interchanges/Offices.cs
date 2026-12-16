@@ -43,7 +43,10 @@ namespace Interchanges
     internal static class Offices
     {
         public const string Prefix = "[interchange office] ";
+        public const string ShedPrefix = "[interchange shed] ";
         public static readonly List<(OfficeSpec Spec, GameObject Office)> Built = new List<(OfficeSpec, GameObject)>();
+        /// <summary>Each office's lost and found shed and dumpster, copied from its stock office's (Shed).</summary>
+        public static readonly List<(OfficeSpec Spec, GameObject Shed)> Sheds = new List<(OfficeSpec, GameObject)>();
         public static readonly List<string> Notes = new List<string>();
 
         private static readonly string[] LeftOut = { "ItemsOffice_", "[vegmask]" };
@@ -81,6 +84,7 @@ namespace Interchanges
             if (stock == null)
                 return;
             Built.Clear();
+            Sheds.Clear();
             Notes.Clear();
             foreach (var layout in Main.Layouts.Where(Builder.Built.Contains))
                 foreach (var spec in layout.Offices)
@@ -94,8 +98,17 @@ namespace Interchanges
                         Notes.Add($"office {spec.Name}: failed: {e.Message}");
                         Main.Error($"office {spec.Name}: {e}");
                     }
+                    try
+                    {
+                        Shed(spec, stock, content.transform);
+                    }
+                    catch (Exception e)
+                    {
+                        Notes.Add($"office {spec.Name}: failed: {e.Message}");
+                        Main.Error($"office {spec.Name}: {e}");
+                    }
                 }
-            Main.Log($"offices: {Built.Count} built" + (Notes.Count > 0 ? "; " + string.Join("; ", Notes) : ""));
+            Main.Log($"offices: {Built.Count} built, {Sheds.Count} shed(s)" + (Notes.Count > 0 ? "; " + string.Join("; ", Notes) : ""));
             // The interchanges' codes on every office's wall map, the copies' too.
             MapNames.Content = content.transform;
             try
@@ -147,6 +160,80 @@ namespace Interchanges
                 Object.DestroyImmediate(holder);
             }
         }
+
+        /// <summary>The parts of a stock office's lost and found that stand beside it, under its anchor: the dumpster by name.</summary>
+        private const string Dumpster = "ItemDumpster";
+
+        /// <summary>
+        /// A lost and found shed beside the office, as each stock office has one (kiha110, Nexus,
+        /// 2026-12-14: "if you lose your request form for any reason, the station building doesn't
+        /// have a lost and found shed"). It is a copy of the stock office's own, Forest South's
+        /// OldShed under ForestSouth_office_anchor, with its dumpster, standing where they stand
+        /// from that office. The shed carries the game's lost and found access point
+        /// (StorageAccessPointLostAndFound): the game brings the lost and found's items to
+        /// whichever such shed the player comes near, as at any station. Its two buttons summon
+        /// the player's lost items there (LostAndFoundItemsSummoner).
+        ///
+        /// Copied like the office, in an inactive holder: its buttons are reset as the office's
+        /// are, and its stock vegetation mask is left out (the office's pad and mask cover it).
+        /// It goes under Offices beside the stock anchors, so it moves with them.
+        /// </summary>
+        private static void Shed(OfficeSpec spec, Transform stock, Transform content)
+        {
+            var office = Of(spec.Name);
+            if (office == null)
+                return;
+            var offices = stock.parent;
+            var anchor = offices != null ? offices.Find(spec.Source + "_office_anchor") : null;
+            var source = stock.Find(spec.Source);
+            var shed = anchor != null ? anchor.GetComponentInChildren<StorageAccessPointLostAndFound>(true) : null;
+            // The shed: the anchor's child that holds the access point.
+            var shedTop = shed != null ? shed.transform : null;
+            while (shedTop != null && shedTop.parent != anchor)
+                shedTop = shedTop.parent;
+            if (source == null || shedTop == null)
+            {
+                Notes.Add($"shed {spec.Name}: no lost and found shed at {spec.Source}; not built");
+                return;
+            }
+            var dumpster = anchor.Find(Dumpster);
+            var holder = new GameObject("[interchange shed staging]");
+            holder.SetActive(false);
+            try
+            {
+                var top = new GameObject(ShedPrefix + spec.Name);
+                top.transform.SetParent(holder.transform, false);
+                top.transform.SetPositionAndRotation(office.transform.position, office.transform.rotation);
+                foreach (var part in new[] { shedTop, dumpster }.Where(t => t != null))
+                {
+                    // Where the part stands from the stock office, from the copy.
+                    var at = source.InverseTransformPoint(part.position);
+                    var turn = Quaternion.Inverse(source.rotation) * part.rotation;
+                    var copy = Object.Instantiate(part.gameObject, top.transform, false);
+                    copy.name = part.name;
+                    copy.transform.SetPositionAndRotation(office.transform.TransformPoint(at), office.transform.rotation * turn);
+                    copy.transform.localScale = part.lossyScale;
+                }
+                foreach (var mask in top.GetComponentsInChildren<AwesomeTechnologies.VegetationMaskArea>(true).Select(m => m.gameObject).ToList())
+                    Object.DestroyImmediate(mask);
+                foreach (var item in top.GetComponentsInChildren<DV.CabControls.ItemBase>(true).Select(i => i.gameObject).ToList())
+                    Object.DestroyImmediate(item);
+                var reset = ResetControls(top);
+                // Into place beside the stock anchors: it wakes here.
+                top.transform.SetParent(offices, true);
+                Sheds.Add((spec, top));
+                Notes.Add($"shed {spec.Name}: copy of {spec.Source}'s {shedTop.name}" + (dumpster != null ? " and " + Dumpster : "") +
+                          $"; {reset} control part(s) reset");
+            }
+            finally
+            {
+                Object.DestroyImmediate(holder);
+            }
+        }
+
+        /// <summary>The lost and found shed beside an interchange's office, if it was built this load.</summary>
+        public static GameObject ShedOf(string name) =>
+            Sheds.FirstOrDefault(b => b.Spec.Name == name && b.Shed != null).Shed;
 
         /// <summary>
         /// Takes out of a copied office what its parts added to themselves when the stock office

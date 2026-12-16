@@ -128,6 +128,8 @@ namespace Interchanges
                 return;
             var where = (stack ?? "").Split('\n').Select(l => l.Trim()).FirstOrDefault(l => l.Length > 0) ?? "";
             var key = $"{(loaded ? "playing" : "loading")} {type}: {(condition ?? "").Split('\n')[0]}{(where.Length > 0 ? " @ " + where : "")}";
+            if ((condition ?? "").StartsWith("Point Set Traveller not moving", StringComparison.Ordinal))
+                travellerStuck = true;
             if (!logged.ContainsKey(key))
             {
                 logged[key] = 0;
@@ -138,11 +140,33 @@ namespace Interchanges
 
         // ------------------------------------------------------------ menu
 
+        // A car's traveller the game reports stuck: which cars were moving then, and on what track (at most three times).
+        private static bool travellerStuck;
+        private static int travellerReports;
+        private static float nextTravellerReport;
+
+        private void ReportMovingCars()
+        {
+            var player = PlayerManager.PlayerTransform;
+            var moving = (SingletonBehaviour<CarSpawner>.Instance?.AllCars ?? new List<TrainCar>())
+                .Where(c => c != null && (Mathf.Abs(c.GetForwardSpeed()) > 0.2f || c.Bogies.Any(b => b.rb != null && b.rb.velocity.magnitude > 0.2f))).ToList();
+            Line($"stuck traveller reported: {moving.Count} car(s) moving" + (moving.Count == 0 ? "" : ": " + string.Join("; ", moving.Take(8).Select(c =>
+                $"{c.ID} {c.carLivery?.id} {c.GetForwardSpeed():F2} m/s, derailed {c.derailed}, bogies on {string.Join(" / ", c.Bogies.Select(b => $"{Short(b.track)} at {(b.track != null ? b.traveller.Span : 0):F1} m"))}, " +
+                $"{(player != null ? (c.transform.position - player.position).magnitude : -1f):F0} m from the player"))));
+        }
+
         private static float menuSince = -1f;
         private static bool menuShot;
 
         private void Update()
         {
+            if (travellerStuck && travellerReports < 3 && Time.unscaledTime >= nextTravellerReport)
+            {
+                travellerStuck = false;
+                travellerReports++;
+                nextTravellerReport = Time.unscaledTime + 60f;
+                try { ReportMovingCars(); } catch (Exception e) { Main.Log("stuck traveller report threw: " + e.Message); }
+            }
             if (!requested || continued || WorldStreamingInit.IsLoaded || Time.unscaledTime < nextMenuCheck)
                 return;
             nextMenuCheck = Time.unscaledTime + 2f;
@@ -295,7 +319,12 @@ namespace Interchanges
                     yield return Push(run);
                 }
             if (!quick)
+            {
                 Try("office check", OfficeCheck);
+                yield return ShedCheck();
+                yield return SummonCheck();
+                yield return TailChecks();
+            }
             Try("VR parts reset", VrReset);
             foreach (var layout in Main.Layouts)
                 foreach (var view in layout.Views)
@@ -1944,6 +1973,84 @@ namespace Interchanges
         }
 
         /// <summary>
+        /// Each office's lost and found shed (Offices.Shed): its parts stand from the office where
+        /// the stock ones stand from Forest South's, it has the game's access point, registered,
+        /// and its two summon buttons, and the game treats it as a lost and found: every item is
+        /// summoned to the lost and found, the player stands at the shed, and the game brings the
+        /// shed's fittings (StorageShedCustomization) and the lost items there.
+        /// </summary>
+        private IEnumerator ShedCheck()
+        {
+            var storage = SingletonBehaviour<StorageController>.Instance;
+            foreach (var spec in OfficeSpecs)
+            {
+                var office = Offices.Of(spec.Name);
+                var shed = Offices.ShedOf(spec.Name);
+                if (office == null || shed == null)
+                {
+                    Problem($"shed {spec.Name}: not built");
+                    continue;
+                }
+                var stockOffice = office.transform.parent != null ? office.transform.parent.Find(spec.Source) : null;
+                var anchor = shed.transform.parent != null ? shed.transform.parent.Find(spec.Source + "_office_anchor") : null;
+                if (stockOffice == null || anchor == null)
+                {
+                    Problem($"shed {spec.Name}: stock office {spec.Source} or its anchor not found to compare");
+                    continue;
+                }
+                foreach (Transform part in shed.transform)
+                {
+                    var stockPart = anchor.Find(part.name);
+                    if (stockPart == null)
+                    {
+                        Problem($"shed {spec.Name}: {part.name} has no stock original");
+                        continue;
+                    }
+                    var off = (office.transform.InverseTransformPoint(part.position) - stockOffice.InverseTransformPoint(stockPart.position)).magnitude;
+                    var turn = Quaternion.Angle(Quaternion.Inverse(office.transform.rotation) * part.rotation,
+                                                Quaternion.Inverse(stockOffice.rotation) * stockPart.rotation);
+                    Line($"shed {spec.Name}: {part.name} {off:F3} m and {turn:F2} deg off where the stock one stands from its office; active {part.gameObject.activeInHierarchy}");
+                    if (off > 0.01f || turn > 0.1f)
+                        Problem($"shed {spec.Name}: {part.name} not where the stock one stands");
+                }
+                var points = shed.GetComponentsInChildren<StorageAccessPointLostAndFound>(true);
+                var summoners = shed.GetComponentsInChildren<DV.Storages.LostAndFoundItemsSummoner>(true).Length;
+                var masks = shed.GetComponentsInChildren<AwesomeTechnologies.VegetationMaskArea>(true).Length;
+                var registered = points.Count(p => storage != null && storage.allAccessPoints.Contains(p));
+                var ready = points.Count(p => p.enabled && p.storage != null);
+                Line($"shed {spec.Name}: access points {points.Length} ({registered} registered, {ready} with the lost and found), summon buttons {summoners}, stock vegetation masks {masks}");
+                if (points.Length != 1 || registered != 1 || ready != 1 || summoners != 2 || masks != 0)
+                    Problem($"shed {spec.Name}: not a working lost and found");
+                if (points.Length != 1 || storage == null)
+                    continue;
+                // As a player would: their things summoned to the lost and found, then the player at the shed.
+                storage.ForceSummonAllWorldItemsToLostAndFound(true, true, true);
+                var point = points[0];
+                var top = point.transform;
+                while (top.parent != null && top.parent != shed.transform)
+                    top = top.parent;
+                var porch = point.transform.position - office.transform.right * 4f + Vector3.up * 1.5f;
+                PlayerManager.TeleportPlayer(porch, Quaternion.LookRotation(point.transform.position - porch), null, false);
+                var fittings = DV.Customization.SingletonCustomization<DV.Customization.StorageShedCustomization>.I;
+                var waited = 0f;
+                while (waited < 20f && (fittings == null || fittings.transform.parent != top))
+                {
+                    yield return new WaitForSeconds(0.5f);
+                    waited += 0.5f;
+                }
+                yield return new WaitForSeconds(5f);
+                var here = fittings != null && fittings.transform.parent == top;
+                var items = top.GetComponentsInChildren<DV.CabControls.ItemBase>(false).Length;
+                Line($"shed {spec.Name}: lost and found {(here ? "brought here" : "not brought here")} after {waited:F1} s; {items} item(s) in the shed; " +
+                     $"the lost and found holds {(storage.StorageLostAndFound.HasAnyItem() ? "items" : "nothing")}");
+                if (!here)
+                    Problem($"shed {spec.Name}: the game didn't bring the lost and found to it");
+                else if (storage.StorageLostAndFound.HasAnyItem() && items == 0)
+                    Problem($"shed {spec.Name}: the lost and found has items, but none came to the shed");
+            }
+        }
+
+        /// <summary>
         /// Every object in the copy carries the same components as its stock original, now both
         /// have woken: a control that set itself up twice (a copied handler beside its own)
         /// shows here as an extra component.
@@ -2557,6 +2664,508 @@ namespace Interchanges
             handler.EndInteraction();
             how = $"{handler.GetType().Name} on {collider.name} ({handlers} grab handler(s), {impls} implementation(s))";
             return handlers == 1 && impls == 1;
+        }
+
+        // ------------------------------------------------------------ the tails and the shed's buttons (#356)
+
+        // Double-headed pairs as kiha110 shunts them (Nexus, 2026-12-14): two DE6s, and two S282s with their tenders.
+        private static readonly string[][] TailPairs =
+        {
+            new[] { "LocoDE6", "LocoDE6" },
+            new[] { "LocoS282A", "LocoS282B", "LocoS282A", "LocoS282B" },
+        };
+        private const float TailStopShort = 3f;   // the leading coupler stops this far short of the tail's end, m
+
+        /// <summary>A track's position at a span, carried on straight past either end (world frame).</summary>
+        private static Vector3 TailAt(RailTrack t, double span)
+        {
+            var length = t.GetKinkedPointSet().span;
+            var s = Math.Max(0.5, Math.Min(length - 0.5, span));
+            var dir = (TrackWorld(t, s + 0.5) - TrackWorld(t, s - 0.5)).normalized;
+            return TrackWorld(t, s) + dir * (float)(span - s);
+        }
+
+        private static Vector3 TailDir(RailTrack t, double span)
+        {
+            var length = t.GetKinkedPointSet().span;
+            var s = Math.Max(1.0, Math.Min(length - 1.0, span));
+            return (TrackWorld(t, s + 1) - TrackWorld(t, s - 1)).normalized;
+        }
+
+        /// <summary>Where a world point lies along a track, in metres from its start: before the start negative, past its end over its length.</summary>
+        private static double SpanOn(RailTrack t, Vector3 world)
+        {
+            var pts = t.GetKinkedPointSet().points;
+            var p = world - WorldMover.currentMove;
+            var best = double.MaxValue;
+            double span = 0;
+            for (var i = 0; i + 1 < pts.Length; i++)
+            {
+                var a = (Vector3)pts[i].position;
+                var ab = (Vector3)pts[i + 1].position - a;
+                var len2 = ab.sqrMagnitude;
+                if (len2 < 1e-9f)
+                    continue;
+                var u = Vector3.Dot(p - a, ab) / len2;
+                if (i > 0) u = Mathf.Max(u, 0f);
+                if (i + 2 < pts.Length) u = Mathf.Min(u, 1f);
+                var d = (p - (a + ab * u)).sqrMagnitude;
+                if (d < best)
+                {
+                    best = d;
+                    span = pts[i].span + u * (pts[i + 1].span - pts[i].span);
+                }
+            }
+            return span;
+        }
+
+        private static float GroundY(Vector3 world, float fallback)
+        {
+            return Physics.Raycast(world + Vector3.up * 200f, Vector3.down, out var hit, 500f, LayerMask.GetMask("Terrain")) ? hit.point.y : fallback;
+        }
+
+        /// <summary>
+        /// A double-headed pair of engines through each yard's far ladder onto its tail (#356; kiha110, Nexus,
+        /// 2026-12-14): spawned coupled on yard 1 and moved by a traction-like force on every car (Drive) through the
+        /// ladder, slowing to stop with the leading coupler a few metres short of the tail's end. Both engines must
+        /// then stand wholly on the tail: every bogie on it, and the trailing coupler past the points of the ladder's
+        /// last switch, where the tail starts. Photographed standing; then the tail's ground without them from six
+        /// places, and its cross-sections checked for holes, steps and overlapping surfaces.
+        /// </summary>
+        private IEnumerator TailChecks()
+        {
+            foreach (var layout in Builder.Built)
+            {
+                var code = layout.Code?.ToLowerInvariant() ?? layout.Site;
+                var run = layout.Runs.FirstOrDefault(r => r.To.EndsWith(" tail", StringComparison.Ordinal));
+                var tail = run != null ? Find(run.To) : null;
+                var yard = run != null ? Find(run.From) : null;
+                if (tail == null || yard == null)
+                {
+                    Problem($"tail {code}: no run onto the tail, or its tracks not found");
+                    continue;
+                }
+                foreach (var pair in TailPairs)
+                    yield return PairToTail(code, run, yard, tail, pair);
+                yield return TailViews(code, tail);
+                Try($"tail {code}: ground sections", () => TailSections(code, tail));
+            }
+        }
+
+        private IEnumerator PairToTail(string code, RunSpec run, RailTrack yard, RailTrack tail, string[] ids)
+        {
+            var what = ids.Length == 2 ? $"2x {ids[0]}" : $"2x {ids[0]}+{ids[1]}";
+            var tag = ids[0].Replace("Loco", "").TrimEnd('A').ToLowerInvariant();
+            var liveries = ids.Select(id => DV.Globals.G.Types.Liveries.FirstOrDefault(l => l.id == id)).ToList();
+            if (liveries.Any(l => l == null))
+            {
+                Problem($"tail {code} {what}: livery not found");
+                yield break;
+            }
+            var route = FindRoute(yard, tail);
+            if (route == null)
+            {
+                Problem($"tail {code} {what}: no route from {Short(yard)} to {Short(tail)}");
+                yield break;
+            }
+            foreach (var (j, b) in route.Settings)
+                j.Switch(Junction.SwitchMode.NO_SOUND, b);
+            var points = tail.inJunction ?? tail.outJunction;
+            var switchName = points != null ? (points.transform.parent?.name ?? points.name) : "none";
+            var startFromEnd = tail.inJunction == null;   // the tail runs from its switch at its start (span 0) in both layouts
+            PlayerManager.TeleportPlayer(TrackWorld(yard, run.FromSpan) + Vector3.up * 3f, Quaternion.identity, null, false);
+            yield return new WaitForSeconds(8f);
+            List<TrainCar> cars = null;
+            try
+            {
+                cars = SingletonBehaviour<CarSpawner>.Instance.SpawnCarTypesOnTrackStrict(liveries, yard, true, false, run.FromSpan);
+            }
+            catch (Exception e)
+            {
+                Problem($"tail {code} {what}: spawning threw: {e.GetBaseException().Message}");
+            }
+            if (cars == null || cars.Count != ids.Length)
+            {
+                Problem($"tail {code} {what}: could not spawn on {Short(yard)} at {run.FromSpan} m");
+                if (cars != null)
+                    SingletonBehaviour<CarSpawner>.Instance.DeleteTrainCars(cars, true);
+                yield break;
+            }
+            yield return new WaitForSeconds(4f);
+            // Coupled as a player couples them, if the spawn left any neighbours apart: the nearest free couplers of
+            // each pair of neighbours (a steam engine's rear to its tender's front, a tender's rear to the next engine).
+            var dir0 = TailDir(yard, run.FromSpan);
+            var ordered = cars.OrderBy(c => Vector3.Dot(c.transform.position, dir0)).ToList();
+            var coupledHere = 0;
+            for (var i = 0; i + 1 < ordered.Count; i++)
+            {
+                var (mine, theirs) = ordered[i].couplers.SelectMany(a => ordered[i + 1].couplers.Select(b => (a, b)))
+                    .OrderBy(ab => (ab.a.transform.position - ab.b.transform.position).sqrMagnitude).First();
+                if (mine.IsCoupled() && mine.GetCoupled() == theirs)
+                    continue;
+                var gap = (mine.transform.position - theirs.transform.position).magnitude;
+                if (!mine.IsCoupled() && !theirs.IsCoupled() && gap < 3f)
+                {
+                    mine.CoupleTo(theirs, false);
+                    coupledHere++;
+                }
+                Line($"tail {code} {what}: {ordered[i].carLivery.id} and {ordered[i + 1].carLivery.id} not coupled by the spawn, {gap:F2} m apart; " +
+                     $"{(mine.IsCoupled() ? "coupled" : "NOT coupled")} here");
+            }
+            if (coupledHere > 0)
+                yield return new WaitForSeconds(3f);
+            var inSet = cars[0].trainset?.cars.Count ?? 0;
+            var length = cars.Sum(c => (c.frontCoupler.transform.position - c.rearCoupler.transform.position).magnitude);
+            Line($"tail {code} {what}: spawned on {Short(yard)} at {run.FromSpan} m; {inSet} of {cars.Count} cars in one train, {length:F1} m over the couplers; " +
+                 $"tail {tail.GetKinkedPointSet().span:F1} m from {switchName}{(startFromEnd ? " (at its end)" : "")}");
+            if (inSet != cars.Count)
+                Problem($"tail {code} {what}: the pair did not couple into one train");
+            // Released, as a driver would before moving off: the game sets a spawned engine's brakes on.
+            void Release()
+            {
+                foreach (var c in cars)
+                {
+                    var ctrl = c.SimController?.controlsOverrider;
+                    ctrl?.Throttle?.Set(0f);
+                    ctrl?.Brake?.Set(0f);
+                    ctrl?.IndependentBrake?.Set(0f);
+                    ctrl?.DynamicBrake?.Set(0f);
+                    ctrl?.Handbrake?.Set(0f);
+                    c.brakeSystem?.ClearCylinderPressure();
+                }
+            }
+            Release();
+            var dir = TailDir(yard, run.FromSpan) * (route.Forward ? 1f : -1f);
+            var signs = cars.ToDictionary(c => c, c => Vector3.Dot(c.transform.forward, dir) >= 0 ? 1f : -1f);
+            var lead = cars.OrderByDescending(c => Vector3.Dot(c.transform.position, dir)).First();
+            var trail = cars.OrderBy(c => Vector3.Dot(c.transform.position, dir)).First();
+            var leadCoupler = lead.couplers.OrderByDescending(k => Vector3.Dot(k.transform.position, dir)).First();
+            var trailCoupler = trail.couplers.OrderBy(k => Vector3.Dot(k.transform.position, dir)).First();
+            var leadBogie = lead.Bogies.OrderByDescending(b => Vector3.Dot(b.transform.position, dir)).First();
+            var tailLength = tail.GetKinkedPointSet().span;
+            var stopAt = tailLength - TailStopShort;
+            var pathLength = route.Path.Sum(t => t.GetKinkedPointSet().span);
+            var timeout = (float)pathLength / 2f + 120f;
+            var visited = new List<RailTrack>();
+            var t0 = Time.time;
+            var lastTeleport = -100f;
+            var lastBrake = Time.time;
+            var maxBraking = 0f;
+            var arrived = false;
+            while (Time.time - t0 < timeout)
+            {
+                yield return new WaitForFixedUpdate();
+                if (cars.Any(c => c == null || c.derailed))
+                    break;
+                if (leadBogie.track != null && (visited.Count == 0 || visited[visited.Count - 1] != leadBogie.track))
+                    visited.Add(leadBogie.track);
+                var remaining = leadBogie.track == tail ? (float)(stopAt - SpanOn(tail, leadCoupler.transform.position)) : 1000f;
+                if (remaining <= 0f)
+                {
+                    arrived = true;
+                    break;
+                }
+                var v = Mathf.Clamp(remaining * 0.25f, 0.6f, 5f);
+                foreach (var c in cars)
+                    Drive(c, signs[c] * v);
+                if (Time.time - lastBrake > 1f)
+                {
+                    lastBrake = Time.time;
+                    var braking = cars.Max(c => c.brakeSystem != null ? c.brakeSystem.brakingFactor : 0f);
+                    maxBraking = Mathf.Max(maxBraking, braking);
+                    if (braking > 0.02f)
+                        Release();
+                }
+                if (Time.time - lastTeleport > 10f)
+                {
+                    PlayerManager.TeleportPlayer(lead.transform.position + lead.transform.right * 10f + Vector3.up * 3f, Quaternion.identity, null, false);
+                    lastTeleport = Time.time;
+                }
+            }
+            var elapsed = Time.time - t0;
+            for (var i = 0; i < 250 && cars.All(c => c != null && !c.derailed); i++)
+            {
+                foreach (var c in cars)
+                    Drive(c, 0f);
+                yield return new WaitForFixedUpdate();
+            }
+            yield return new WaitForSeconds(3f);
+            var derailed = cars.Any(c => c == null || c.derailed);
+            if (derailed)
+            {
+                Problem($"tail {code} {what}: derailed after {elapsed:F0} s; path {string.Join(" > ", visited.Select(Short))}");
+                SingletonBehaviour<CarSpawner>.Instance.DeleteTrainCars(cars.Where(c => c != null).ToList(), true);
+                yield break;
+            }
+            var couplerSpans = cars.SelectMany(c => c.couplers).Select(k => SpanOn(tail, k.transform.position)).ToList();
+            var clear = couplerSpans.Min();
+            var shortOfEnd = tailLength - couplerSpans.Max();
+            var bogies = cars.SelectMany(c => c.Bogies).ToList();
+            var offTail = bogies.Count(b => b.track != tail);
+            var fromPoints = points != null ? (trailCoupler.transform.position - points.transform.position).magnitude : float.NaN;
+            var speed = cars.Max(c => Mathf.Abs(c.GetForwardSpeed()));
+            Line($"tail {code} {what}: {(arrived ? "stopped on the tail" : "did NOT reach its stop")} after {elapsed:F0} s; path {string.Join(" > ", visited.Select(Short))}");
+            Line($"tail {code} {what}: trailing coupler {clear:F1} m along the tail past {switchName}'s points ({fromPoints:F1} m from the switch's origin), " +
+                 $"leading coupler {shortOfEnd:F1} m short of the tail's end; {bogies.Count - offTail} of {bogies.Count} bogies on the tail; " +
+                 $"{speed:F2} m/s after stopping; brakes held off (most braking seen {maxBraking:F2})");
+            if (!arrived)
+                Problem($"tail {code} {what}: the pair did not reach the tail's end");
+            else if (offTail > 0 || clear <= 0)
+                Problem($"tail {code} {what}: the pair is not clear of {switchName} ({offTail} bogie(s) off the tail, trailing coupler at {clear:F1} m)");
+            // Standing, photographed: from behind the switch along the tail, and from the side.
+            var side = Vector3.Cross(Vector3.up, TailDir(tail, tailLength / 2)).normalized;
+            yield return TailShot($"tail-{code}-{tag}-from-switch", () =>
+            {
+                var eye = TailAt(tail, -28) + side * 7f + Vector3.up * 5f;
+                return (eye, TailAt(tail, 45) + Vector3.up * 1.5f);
+            }, 55f, false);
+            yield return TailShot($"tail-{code}-{tag}-side", () => (TailAt(tail, 35) + side * 55f + Vector3.up * 14f, TailAt(tail, 32)), 60f, false);
+            SingletonBehaviour<CarSpawner>.Instance.DeleteTrainCars(cars, true);
+            yield return new WaitForSeconds(2f);
+        }
+
+        /// <summary>A view placed off the track, the terrain around it loaded first; with onGround the eye's height is over the ground.</summary>
+        private IEnumerator TailShot(string name, Func<(Vector3 Eye, Vector3 Target)> at, float fov, bool onGround, float height = 1.7f)
+        {
+            var (eye0, _) = at();
+            PlayerManager.TeleportPlayer(new Vector3(eye0.x, GroundY(eye0, eye0.y) + 1.5f, eye0.z), Quaternion.identity, null, false);
+            yield return new WaitForSeconds(3f);
+            var grid = SingletonBehaviour<TerrainGrid>.Instance;
+            for (var waited = 0f; grid != null && grid.IsLoadingInProgress() && waited < 60f; waited += 1f)
+                yield return new WaitForSeconds(1f);
+            yield return new WaitForSeconds(6f);
+            Try("ground check", Ground);
+            yield return Capture(name, () =>
+            {
+                var (eye, target) = at();
+                if (onGround)
+                    eye.y = GroundY(eye, eye.y) + height;
+                return (eye, target);
+            }, fov);
+        }
+
+        private IEnumerator TailViews(string code, RailTrack tail)
+        {
+            var l = tail.GetKinkedPointSet().span;
+            Vector3 Side() => Vector3.Cross(Vector3.up, TailDir(tail, l / 2)).normalized;
+            yield return TailShot($"tail-{code}-along", () => (TailAt(tail, -2) + Side() * 2.5f + Vector3.up * 1.8f, TailAt(tail, l) + Vector3.up * 0.8f), 55f, false);
+            yield return TailShot($"tail-{code}-from-end", () => (TailAt(tail, l + 14) + Side() * 3f, TailAt(tail, 20) + Vector3.up * 0.5f), 55f, true, 1.8f);
+            yield return TailShot($"tail-{code}-left", () => (TailAt(tail, l / 2) + Side() * 20f + Vector3.up * 3f, TailAt(tail, l / 2) - Side() * 5f - Vector3.up * 1f), 60f, true, 2.5f);
+            yield return TailShot($"tail-{code}-right", () => (TailAt(tail, l / 2) - Side() * 20f + Vector3.up * 3f, TailAt(tail, l / 2) + Side() * 5f - Vector3.up * 1f), 60f, true, 2.5f);
+            yield return TailShot($"tail-{code}-above", () => (TailAt(tail, l / 2) + Side() * 35f + Vector3.up * 30f, TailAt(tail, l / 2)), 55f, false);
+            yield return TailShot($"tail-{code}-fill-end", () => (TailAt(tail, l + 25) + Side() * 12f, TailAt(tail, l) - Vector3.up * 2f), 55f, true, 1.7f);
+        }
+
+        /// <summary>
+        /// The ground across the tail every 4 m, from 10 m before its switch to 30 m past its end, 25 m either side:
+        /// every sample must find the ground (no hole), find one surface only (nothing floating over it), and no step
+        /// between samples 1 m apart may be steeper than the bed's cut slopes allow.
+        /// </summary>
+        private void TailSections(string code, RailTrack tail)
+        {
+            var grid = SingletonBehaviour<TerrainGrid>.Instance;
+            var terrain = LayerMask.GetMask("Terrain");
+            var root = Root;
+            var l = tail.GetKinkedPointSet().span;
+            int samples = 0, holes = 0, unloaded = 0, doubled = 0;
+            float worstAcross = 0f, worstAlong = 0f;
+            string worstAcrossAt = "", worstAlongAt = "", firstHole = null, firstDouble = null;
+            var tiles = new HashSet<string>();
+            float minRise = float.MaxValue, maxRise = float.MinValue;
+            Dictionary<int, float> prevRow = null;
+            for (var s = -10.0; s <= l + 30.0; s += 4.0)
+            {
+                var centre = TailAt(tail, s);
+                var side = Vector3.Cross(Vector3.up, TailDir(tail, s)).normalized;
+                var row = new Dictionary<int, float>();
+                float? prev = null;
+                for (var x = -25; x <= 25; x++)
+                {
+                    var w = centre + side * x;
+                    if (grid == null || !grid.IsInLoadedCell(w))
+                    {
+                        unloaded++;
+                        prev = null;
+                        continue;
+                    }
+                    var hits = Physics.RaycastAll(new Vector3(w.x, w.y + 80f, w.z), Vector3.down, 200f, terrain);
+                    if (hits.Length == 0)
+                    {
+                        holes++;
+                        firstHole = firstHole ?? $"{s:F0} m, {x} m";
+                        prev = null;
+                        continue;
+                    }
+                    samples++;
+                    var ys = hits.Select(h => h.point.y).OrderByDescending(y => y).ToList();
+                    foreach (var h in hits)
+                        tiles.Add(h.collider.name);
+                    if (ys[0] - ys[ys.Count - 1] > 0.05f)
+                    {
+                        doubled++;
+                        firstDouble = firstDouble ?? $"{s:F0} m, {x} m: {ys.Count} surfaces {ys[0] - ys[ys.Count - 1]:F2} m apart";
+                    }
+                    var y0 = ys[0];
+                    row[x] = y0;
+                    if (Math.Abs(x) <= 3 && s >= 0 && s <= l)
+                    {
+                        var rise = centre.y - y0;
+                        minRise = Mathf.Min(minRise, rise);
+                        maxRise = Mathf.Max(maxRise, rise);
+                    }
+                    if (prev != null && Mathf.Abs(y0 - prev.Value) > worstAcross)
+                    {
+                        worstAcross = Mathf.Abs(y0 - prev.Value);
+                        worstAcrossAt = $"{s:F0} m, {x} m";
+                    }
+                    if (prevRow != null && prevRow.TryGetValue(x, out var before) && Mathf.Abs(y0 - before) / 4f > worstAlong)
+                    {
+                        worstAlong = Mathf.Abs(y0 - before) / 4f;
+                        worstAlongAt = $"{s:F0} m, {x} m";
+                    }
+                    prev = y0;
+                }
+                prevRow = row;
+            }
+            Line($"tail {code}: ground sections: {samples} samples on {tiles.Count} terrain tile(s) ({string.Join(", ", tiles.OrderBy(t => t))}), {unloaded} not loaded; " +
+                 $"holes {holes}{(firstHole != null ? $" (first at {firstHole})" : "")}; overlapping surfaces {doubled}{(firstDouble != null ? $" (first at {firstDouble})" : "")}");
+            Line($"tail {code}: rail over the ground within 3 m of the centre line {minRise:F2}..{maxRise:F2} m; steepest step across {worstAcross:F2} m in 1 m (at {worstAcrossAt}), " +
+                 $"along {worstAlong:F2} m per m (at {worstAlongAt})");
+            if (samples == 0)
+                Problem($"tail {code}: the ground around the tail never loaded");
+            if (holes > 0)
+                Problem($"tail {code}: {holes} hole(s) in the ground around the tail");
+            if (doubled > 0)
+                Problem($"tail {code}: {doubled} place(s) with more than one ground surface around the tail");
+            if (worstAcross > 1.5f || worstAlong > 1.5f)
+                Problem($"tail {code}: a step in the ground steeper than any bed slope around the tail");
+            if (samples > 0 && (minRise < 0.05f || maxRise > 0.6f))
+                Problem($"tail {code}: the rail stands {minRise:F2}..{maxRise:F2} m over the ground on the tail");
+        }
+
+        /// <summary>
+        /// Each shed's summon buttons, pressed as a player presses them (Click): one of the player's things is left
+        /// out at the yard's tail, then a press must bring it into the lost and found, and with the player at the shed,
+        /// into the shed. Prefers a job booklet or other booklet, else any item of the player's.
+        /// </summary>
+        private IEnumerator SummonCheck()
+        {
+            var storage = SingletonBehaviour<StorageController>.Instance;
+            if (storage == null)
+            {
+                Problem("summon: no storage controller");
+                yield break;
+            }
+            foreach (var layout in Main.Layouts.Where(Builder.Built.Contains))
+                foreach (var spec in layout.Offices)
+                {
+                    var code = layout.Code?.ToLowerInvariant() ?? layout.Site;
+                    var office = Offices.Of(spec.Name);
+                    var shed = Offices.ShedOf(spec.Name);
+                    var point = shed != null ? shed.GetComponentsInChildren<StorageAccessPointLostAndFound>(true).FirstOrDefault() : null;
+                    var summoners = shed != null ? shed.GetComponentsInChildren<DV.Storages.LostAndFoundItemsSummoner>(true) : new DV.Storages.LostAndFoundItemsSummoner[0];
+                    var tail = Find(layout.Runs.FirstOrDefault(r => r.To.EndsWith(" tail", StringComparison.Ordinal))?.To ?? "");
+                    if (office == null || point == null || summoners.Length == 0 || tail == null)
+                    {
+                        Problem($"summon {spec.Name}: no shed, access point, summon button or tail");
+                        continue;
+                    }
+                    var mine = storage.GetAllStorageItems().Where(i => i != null && i.InventorySpecs != null && i.InventorySpecs.BelongsToPlayer && !i.IsGrabbed()).Distinct().ToList();
+                    Line($"summon {spec.Name}: the player's items: " + string.Join(", ", mine.GroupBy(i => i.name.Replace("(Clone)", "").Trim()).Select(g => $"{g.Key} x{g.Count()}")));
+                    var top = point.transform;
+                    while (top.parent != null && top.parent != shed.transform)
+                        top = top.parent;
+                    // Lost out at the tail, beside the track, with the player there (an item dropped where the ground
+                    // isn't loaded falls through it and the game returns it to the lost and found by itself).
+                    Vector3 LostAt()
+                    {
+                        var at = TailAt(tail, 40) + Vector3.Cross(Vector3.up, TailDir(tail, 40)).normalized * 4f;
+                        at.y = GroundY(at, at.y) + 0.3f;
+                        return at;
+                    }
+                    PlayerManager.TeleportPlayer(LostAt() + Vector3.up * 1.5f, Quaternion.identity, null, false);
+                    yield return new WaitForSeconds(3f);
+                    var grid = SingletonBehaviour<TerrainGrid>.Instance;
+                    for (var w = 0f; grid != null && grid.IsLoadingInProgress() && w < 60f; w += 1f)
+                        yield return new WaitForSeconds(1f);
+                    yield return new WaitForSeconds(4f);
+                    // A job booklet left there, as the game makes one for a job (into the world's storage); without a
+                    // job, one of the player's things (not a license: those return by themselves).
+                    DV.CabControls.ItemBase item = null;
+                    var job = (StationController.allStations ?? new List<StationController>()).Where(st => st != null && st.logicStation != null)
+                        .SelectMany(st => st.logicStation.availableJobs).FirstOrDefault(j => j != null);
+                    if (job != null)
+                    {
+                        JobBooklet booklet = null;
+                        try
+                        {
+                            booklet = DV.Booklets.BookletCreator.CreateJobBooklet(job, LostAt(), Quaternion.identity, WorldMover.OriginShiftParent, true);
+                        }
+                        catch (Exception e)
+                        {
+                            Line($"summon {spec.Name}: making a job booklet for {job.ID} threw: {e.GetBaseException().Message}");
+                        }
+                        yield return new WaitForSeconds(2f);
+                        item = booklet != null ? booklet.GetComponent<DV.CabControls.ItemBase>() : null;
+                        Line($"summon {spec.Name}: made a job booklet for {job.ID}: {(item != null ? item.name : "none")}");
+                    }
+                    if (item == null)
+                    {
+                        var things = mine.Where(i => !i.name.StartsWith("License", StringComparison.Ordinal)).ToList();
+                        item = things.FirstOrDefault(i => i.name.StartsWith("MapSchematic", StringComparison.Ordinal))
+                               ?? things.FirstOrDefault(i => i.name.StartsWith("Lantern", StringComparison.Ordinal))
+                               ?? things.FirstOrDefault();
+                        if (item == null)
+                        {
+                            Problem($"summon {spec.Name}: the player has no item to lose");
+                            continue;
+                        }
+                        StorageController.RemoveItemFromCurrentStorageAndAddToWorld(item, LostAt(), Quaternion.identity);
+                    }
+                    yield return new WaitForSeconds(4f);
+                    var dropped = (item.transform.position - LostAt()).magnitude;
+                    var away = (item.transform.position - point.transform.position).magnitude;
+                    Line($"summon {spec.Name}: left '{item.name}' on the ground at the tail, {dropped:F1} m from where it was put, {away:F0} m from the shed; " +
+                         $"in the world's storage {storage.IsInStorageWorld(item)}, in the lost and found {storage.IsInStorageLostAndFound(item)}");
+                    if (!storage.IsInStorageWorld(item) || storage.IsInStorageLostAndFound(item) || dropped > 3f)
+                    {
+                        Problem($"summon {spec.Name}: the item could not be left in the world");
+                        continue;
+                    }
+                    // Read as it is used: the world may move its origin as the player moves.
+                    Vector3 Porch() => point.transform.position - office.transform.right * 4f + Vector3.up * 1.5f;
+                    PlayerManager.TeleportPlayer(Porch(), Quaternion.LookRotation(point.transform.position - Porch()), null, false);
+                    yield return new WaitForSeconds(3f);
+                    var grid2 = SingletonBehaviour<TerrainGrid>.Instance;
+                    for (var w = 0f; grid2 != null && grid2.IsLoadingInProgress() && w < 60f; w += 1f)
+                        yield return new WaitForSeconds(1f);
+                    yield return new WaitForSeconds(4f);
+                    foreach (var s in summoners)
+                        Line($"summon {spec.Name}: button {PathOf(s.transform).Substring(PathOf(shed.transform).Length)}: world {s.summonItemsFromWorld}, home and vehicles {s.summonItemsFromHomeAndVehicles}, snapped {s.summonItemsFromSnapPoints}; active {s.gameObject.activeInHierarchy}");
+                    var button = summoners.FirstOrDefault(s => s.summonItemsFromWorld) ?? summoners[0];
+                    var pressed = Click(button.gameObject, out var how);
+                    Line($"summon {spec.Name}: pressed {button.name}: {how}");
+                    if (!pressed)
+                        Problem($"summon {spec.Name}: the button press: {how}");
+                    var waited = 0f;
+                    bool Arrived() => storage.IsInStorageLostAndFound(item) && item.gameObject.activeInHierarchy &&
+                                      (item.transform.position - point.transform.position).magnitude < 15f;
+                    while (waited < 20f && !Arrived())
+                    {
+                        yield return new WaitForSeconds(0.5f);
+                        waited += 0.5f;
+                    }
+                    yield return new WaitForSeconds(3f);
+                    var d = (item.transform.position - point.transform.position).magnitude;
+                    var local = top.InverseTransformPoint(item.transform.position);
+                    var inShed = item.transform.IsChildOf(top);
+                    Line($"summon {spec.Name}: after {waited:F1} s '{item.name}' is {(storage.IsInStorageLostAndFound(item) ? "in" : "NOT in")} the lost and found, " +
+                         $"{(item.gameObject.activeInHierarchy ? "shown" : "hidden")}, {d:F1} m from the access point, at the shed's ({local.x:F1}, {local.y:F1}, {local.z:F1}), " +
+                         $"{(inShed ? "under the shed" : "under " + (item.transform.parent != null ? item.transform.parent.name : "nothing"))}");
+                    if (!Arrived())
+                        Problem($"summon {spec.Name}: the item didn't come to the shed after the button press");
+                    yield return Capture($"shed-{code}-summoned", () => (Porch() + Vector3.up * 0.3f, item.transform.position), 60f);
+                }
         }
 
         // ------------------------------------------------------------ log
