@@ -199,7 +199,7 @@ namespace Interchanges
                 var started = Perf.Start();
                 try
                 {
-                    MapPicture.Apply();
+                    MapPicture.Apply(transform);
                     Name();
                     // The offices' wall maps, if they could not be named as their scene loaded.
                     if (MapNames.WallMapsNamed == 0)
@@ -308,11 +308,14 @@ namespace Interchanges
             Notes.Clear();
         }
 
-        public static void Apply()
+        public static void Apply(Transform map)
         {
             if (painted != null)
             {
-                Cover();
+                // The first pass also covers the wall maps. Only a newly spawned
+                // map can have brought along another copy of the material.
+                foreach (var renderer in map.GetComponentsInChildren<Renderer>(true))
+                    Cover(renderer.sharedMaterials);
                 return;
             }
             var drawings = MapMarks.Drawings();
@@ -343,8 +346,6 @@ namespace Interchanges
         }
 
         /// <summary>Every material showing the original picture shows the painted one.</summary>
-        private static void Cover() => Cover(Resources.FindObjectsOfTypeAll<Material>());
-
         private static void Cover(Material[] materials)
         {
             foreach (var m in materials)
@@ -423,25 +424,46 @@ namespace Interchanges
             int y0 = Mathf.Max(0, Mathf.FloorToInt(all.Min(p => p.y) - margin)), y1 = Mathf.Min(tex.height - 1, Mathf.CeilToInt(all.Max(p => p.y) + margin));
             int w = x1 - x0 + 1, h = y1 - y0 + 1;
             var px = tex.GetPixels(x0, y0, w, h);
-            var segments = lines.SelectMany(l => l.Zip(l.Skip(1), (a, b) => (a, b))).ToList();
-            float Dist(Vector2 q)
-            {
-                var best = float.MaxValue;
-                foreach (var (a, b) in segments)
+            // Only segments within the antialiased outline can affect a pixel.
+            // Keep the same nearest-point calculation for both the track and its
+            // shadow, but visit each segment's small footprint instead of testing
+            // every pixel in the yard against every segment twice.
+            const float reach = CreamHalf + Outline + 0.5f;
+            var track = new float[px.Length];
+            var shadow = new float[px.Length];
+            for (var k = 0; k < px.Length; k++)
+                track[k] = shadow[k] = float.MaxValue;
+            foreach (var line in lines)
+                for (var k = 1; k < line.Count; k++)
                 {
+                    var a = line[k - 1];
+                    var b = line[k];
                     var ab = b - a;
-                    var t = ab.sqrMagnitude > 0f ? Mathf.Clamp01(Vector2.Dot(q - a, ab) / ab.sqrMagnitude) : 0f;
-                    best = Mathf.Min(best, (a + ab * t - q).sqrMagnitude);
+                    var lengthSquared = ab.sqrMagnitude;
+                    var left = Mathf.Max(x0, Mathf.FloorToInt(Mathf.Min(a.x, b.x) - reach));
+                    var right = Mathf.Min(x1, Mathf.CeilToInt(Mathf.Max(a.x, b.x) + reach));
+                    var bottom = Mathf.Max(y0, Mathf.FloorToInt(Mathf.Min(a.y, b.y) - reach - ShadowSouth));
+                    var top = Mathf.Min(y1, Mathf.CeilToInt(Mathf.Max(a.y, b.y) + reach));
+                    float DistanceSquared(Vector2 q)
+                    {
+                        var t = lengthSquared > 0f ? Mathf.Clamp01(Vector2.Dot(q - a, ab) / lengthSquared) : 0f;
+                        return (a + ab * t - q).sqrMagnitude;
+                    }
+                    for (var y = bottom; y <= top; y++)
+                        for (var x = left; x <= right; x++)
+                        {
+                            var index = (y - y0) * w + x - x0;
+                            var q = new Vector2(x + 0.5f, y + 0.5f);
+                            track[index] = Mathf.Min(track[index], DistanceSquared(q));
+                            shadow[index] = Mathf.Min(shadow[index], DistanceSquared(q + new Vector2(0f, ShadowSouth)));
+                        }
                 }
-                return Mathf.Sqrt(best);
-            }
             var changed = 0;
             for (var j = 0; j < h; j++)
                 for (var i = 0; i < w; i++)
                 {
-                    var q = new Vector2(x0 + i + 0.5f, y0 + j + 0.5f);
-                    var d0 = Dist(q);
-                    var dShadow = Dist(q + new Vector2(0f, ShadowSouth));   // the line moved south, seen from here
+                    var d0 = Mathf.Sqrt(track[j * w + i]);
+                    var dShadow = Mathf.Sqrt(shadow[j * w + i]);
                     var dark = Mathf.Max(Mathf.Clamp01(CreamHalf + Outline + 0.5f - d0), Mathf.Clamp01(CreamHalf + Outline + 0.5f - dShadow));
                     var cream = Mathf.Clamp01(CreamHalf + 0.5f - d0);
                     if (dark <= 0f && cream <= 0f)

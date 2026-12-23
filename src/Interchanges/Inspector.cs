@@ -43,7 +43,7 @@ namespace Interchanges
         private static bool saveTest, reloadTest;   // a real save of cars on our track, then a fresh game loading it
         private static bool saveTestOnly, vanillaTest;
         private static bool driveTest;   // drive across the map timing every frame (with "vanilla": without the mod)
-        private static bool quick;
+        private static bool quick, mapsAndSheds;
         private static HashSet<string> quickViews = new HashSet<string> { "r10-switch", "portal-in", "ime-r18-switch", "ime-portal-in" };
 
         public static bool VanillaRequested(string folder)
@@ -76,6 +76,7 @@ namespace Interchanges
                 reloadTest = text.IndexOf("reload", StringComparison.OrdinalIgnoreCase) >= 0;
                 saveTestOnly = text.IndexOf("savetestonly", StringComparison.OrdinalIgnoreCase) >= 0;
                 vanillaTest = text.IndexOf("vanilla", StringComparison.OrdinalIgnoreCase) >= 0;
+                mapsAndSheds = text.IndexOf("mapsandsheds", StringComparison.OrdinalIgnoreCase) >= 0;
                 quick = text.IndexOf("quick", StringComparison.OrdinalIgnoreCase) >= 0;
                 driveTest = text.IndexOf("drive", StringComparison.OrdinalIgnoreCase) >= 0;
                 var routeLine = text.Split('\n').Select(l => l.Trim()).FirstOrDefault(l => l.StartsWith("route:", StringComparison.Ordinal));
@@ -271,13 +272,22 @@ namespace Interchanges
                 }
                 yield break;
             }
-            if (saveTestOnly)
+            if (saveTestOnly || mapsAndSheds)
             {
                 log = new StreamWriter(Path.Combine(Folder, "inspect.log"), false);
-                Line($"inspection {DateTime.Now:yyyy-MM-dd HH:mm:ss}: save test only");
+                Line($"inspection {DateTime.Now:yyyy-MM-dd HH:mm:ss}: {(mapsAndSheds ? "maps and sheds" : "save test only")}");
                 yield return new WaitForSeconds(8f);
                 Line($"build failure: {Builder.Failure ?? "none"}");
-                yield return SaveTest();
+                if (mapsAndSheds)
+                {
+                    yield return MapAndFastTravel();
+                    yield return ShedCheck();
+                    yield return SummonCheck();
+                    foreach (var timing in Perf.Report())
+                        Line(timing);
+                }
+                else
+                    yield return SaveTest();
                 LogReport();
                 Line($"INSPECTION DONE: {problems} problem(s)");
                 log.Dispose();
@@ -3142,7 +3152,19 @@ namespace Interchanges
                     yield return new WaitForSeconds(4f);
                     foreach (var s in summoners)
                         Line($"summon {spec.Name}: button {PathOf(s.transform).Substring(PathOf(shed.transform).Length)}: world {s.summonItemsFromWorld}, home and vehicles {s.summonItemsFromHomeAndVehicles}, snapped {s.summonItemsFromSnapPoints}; active {s.gameObject.activeInHierarchy}");
-                    var button = summoners.FirstOrDefault(s => s.summonItemsFromWorld) ?? summoners[0];
+                    // StorageWorld includes snapped items and things with a home or
+                    // vehicle respawn parent. The world button excludes both.
+                    var parent = item.GetComponent<RespawnOnDrop>()?.OnValidRespawnParent == true;
+                    var snapped = item.IsSnapped;
+                    Line($"summon {spec.Name}: {item.name} has respawn parent {parent}, snapped {snapped}");
+                    var button = summoners.FirstOrDefault(s => (parent || snapped)
+                        ? (!parent || s.summonItemsFromHomeAndVehicles) && (!snapped || s.summonItemsFromSnapPoints)
+                        : s.summonItemsFromWorld);
+                    if (button == null)
+                    {
+                        Problem($"summon {spec.Name}: no button can recover {item.name}");
+                        continue;
+                    }
                     var pressed = Click(button.gameObject, out var how);
                     Line($"summon {spec.Name}: pressed {button.name}: {how}");
                     if (!pressed)

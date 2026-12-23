@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.14 (2026-12-23)
+
+- The handheld map opens faster the first time you use it. Both interchange yards still appear on newly loaded maps.
+
 ## 0.1.13 (2026-12-16)
 
 - The shunting tracks past the far end of both interchange yards are now 80 m long, so a double-headed pair of engines fits clear of the switches.
